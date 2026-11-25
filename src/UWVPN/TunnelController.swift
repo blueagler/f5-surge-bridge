@@ -250,7 +250,7 @@ final class TunnelRunner {
         }
 
         // The saved cookie remains usable after a detach or a helper failure.
-        let intent: StopIntent = processGateway == gw ? .logout : .detach
+        let intent: StopIntent = processGateway == gw && stopIntent == .none ? .logout : .detach
         stopCurrentProcess(intent: intent) { [weak self, weak operation] in
             guard let self, let operation, self.logoutOperations[gw] === operation else { return }
             guard let session else {
