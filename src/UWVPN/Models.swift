@@ -6,14 +6,18 @@ struct UWGateway: Codable, Hashable {
     let name: String
     let gatewayURL: URL
     let splitRules: Bool?
+    let healthCheckURL: URL?
 
-    static let allInternet = UWGateway(id: "all", name: "All Internet", gatewayURL: URL(string: "https://huskyonnet-ns.uw.edu/")!, splitRules: false)
-    static let campusOnly = UWGateway(id: "campus", name: "Campus Only", gatewayURL: URL(string: "https://huskyonnet.uw.edu/")!, splitRules: true)
+    static let allInternet = UWGateway(id: "all", name: "All Internet", gatewayURL: URL(string: "https://huskyonnet-ns.uw.edu/")!, splitRules: false, healthCheckURL: nil)
+    static let campusOnly = UWGateway(id: "campus", name: "Campus Only", gatewayURL: URL(string: "https://huskyonnet.uw.edu/")!, splitRules: true, healthCheckURL: nil)
 
     var title: String { "\(name) (\(gatewayHost))" }
     var shortLabel: String { name }
     var publishesSplitRules: Bool { splitRules == true }
     var isUWPreset: Bool { [Self.allInternet.gatewayHost, Self.campusOnly.gatewayHost].contains(gatewayHost) }
+    var effectiveHealthCheckURL: URL? {
+        healthCheckURL ?? (isUWPreset ? URL(string: UWConfig.campusTestURL) : nil)
+    }
     var ruleFileStem: String { "uw-\(webStoreUUID.uuidString.lowercased())" }
 
     var gatewayHost: String {
@@ -71,6 +75,14 @@ struct GatewayConfiguration: Codable {
                   url.path.isEmpty || url.path == "/",
                   let host = url.host, Self.isHostname(host) else {
                 throw ConfigurationError("Invalid gateway \(gateway.id). Use a unique ID, a display name, and a root HTTPS URL on port 443.")
+            }
+            if let healthURL = gateway.healthCheckURL {
+                guard healthURL.scheme?.lowercased() == "https", healthURL.user == nil,
+                      URLComponents(url: healthURL, resolvingAgainstBaseURL: false)?.percentEncodedPassword == nil,
+                      healthURL.fragment == nil,
+                      let healthHost = healthURL.host, Self.isHostname(healthHost) else {
+                    throw ConfigurationError("Invalid healthCheckURL for \(gateway.id). Use an HTTPS URL without credentials or a fragment.")
+                }
             }
         }
         guard ids.contains(defaultGateway) else { throw ConfigurationError("defaultGateway must match a gateway ID.") }
@@ -150,11 +162,24 @@ struct StoredSession: Codable, Equatable {
     }
 }
 
+enum TunnelHealth: Equatable {
+    case localReady
+    case upstreamAvailable
+    case degraded
+    case unverified
+}
+
+enum TunnelProbeResult: Equatable {
+    case localUnavailable
+    case upstream(TunnelHealth)
+}
+
 enum TunnelState: Equatable {
     case disconnected
     case authenticating
     case connecting
-    case connected(since: Date)
+    case connected(since: Date, health: TunnelHealth = .localReady)
+    case signingOut
     case reconnecting(attempt: Int)
     case error(String)
 
@@ -165,7 +190,7 @@ enum TunnelState: Equatable {
 
     var isBusyOrUp: Bool {
         switch self {
-        case .authenticating, .connecting, .connected, .reconnecting:
+        case .authenticating, .connecting, .connected, .signingOut, .reconnecting:
             return true
         case .disconnected, .error:
             return false

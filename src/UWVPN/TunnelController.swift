@@ -3,6 +3,13 @@ import Darwin
 import Foundation
 import OSLog
 
+private final class LogoutOperation {
+    var webKitPending = true
+    var serverPending = false
+    var failures: [String] = []
+    var completions: [(Result<Void, NSError>) -> Void] = []
+}
+
 final class TunnelRunner {
     private static let logger = Logger(subsystem: "com.blueagle.uwvpn", category: "Tunnel")
 
@@ -15,6 +22,7 @@ final class TunnelRunner {
     private let relay: GatewayRelay
     private let configuration: GatewayConfiguration
     private let socksPort: UInt16
+    private let tunnelProbe: (UWGateway, UInt16, @escaping (TunnelProbeResult) -> Void) -> Void
     private let onStateChange: () -> Void
 
     private(set) var state: TunnelState = .disconnected {
@@ -30,17 +38,22 @@ final class TunnelRunner {
     private var readinessTimer: DispatchWorkItem?
     private var socksHealthTimer: Timer?
     private var socksHealthProbe: UUID?
+    private var socksHealthTimeout: DispatchWorkItem?
     private var socksHealthFailures = 0
+    private var upstreamHealthFailures = 0
     private var refreshSessionAfterProbe = false
     private var reconnectWorkItem: DispatchWorkItem?
     private var keepaliveTimer: Timer?
     private var keepaliveTask: URLSessionDataTask?
     private var keepaliveRequest: UUID?
     private var activeLogin: WebLoginController?
-    private var clearingWebDataGateways: Set<UWGateway> = []
-    private var loggingOutGateways: Set<UWGateway> = []
+    private var logoutOperations: [UWGateway: LogoutOperation] = [:]
+    private var logoutErrors: [UWGateway: String] = [:]
     private var cachedSessions: [UWGateway: StoredSession] = [:]
     private let serverLogouts = DispatchGroup()
+    private var urlSession: URLSession?
+    private let clearWebsiteData: (UWGateway, @escaping (Result<Void, NSError>) -> Void) -> Void
+    private let configureSession: (URLSessionConfiguration) -> Void
 
     private var desiredConnected = false
     private var networkOnline = true
@@ -48,14 +61,14 @@ final class TunnelRunner {
     private var reconnectAttempts = 0
     private var lastSplitHash: String?
     private var surgeReloadInFlight = false
-    private var urlSession: URLSession?
 
+    private let defaults: UserDefaults
     private let selectedGatewayKey = "selectedGateway"
     private let autoConnectKey = "autoConnect"
 
     var selectedGateway: UWGateway {
         get {
-            if let raw = UserDefaults.standard.string(forKey: selectedGatewayKey),
+            if let raw = defaults.string(forKey: selectedGatewayKey),
                let gw = configuration.gateways.first(where: { $0.id == raw }) {
                 return gw
             }
@@ -67,7 +80,7 @@ final class TunnelRunner {
             if wasUp {
                 disconnect(logoutOnServer: false)
             }
-            UserDefaults.standard.set(newValue.id, forKey: selectedGatewayKey)
+            defaults.set(newValue.id, forKey: selectedGatewayKey)
             onStateChange()
             if wasUp {
                 connect(forceLogin: false)
@@ -76,23 +89,66 @@ final class TunnelRunner {
     }
 
     var autoConnectEnabled: Bool {
-        get { UserDefaults.standard.bool(forKey: autoConnectKey) }
+        get { defaults.bool(forKey: autoConnectKey) }
         set {
-            UserDefaults.standard.set(newValue, forKey: autoConnectKey)
+            defaults.set(newValue, forKey: autoConnectKey)
             onStateChange()
         }
     }
 
     init(relay: GatewayRelay, configuration: GatewayConfiguration, socksPort: UInt16 = UWConfig.socksPort,
+         clearWebsiteData: @escaping (UWGateway, @escaping (Result<Void, NSError>) -> Void) -> Void = WebLoginController.clearWebsiteData,
+         tunnelProbe: ((UWGateway, UInt16, @escaping (TunnelProbeResult) -> Void) -> Void)? = nil,
+         configureSession: @escaping (URLSessionConfiguration) -> Void = { _ in },
+         defaults: UserDefaults = .standard,
          onStateChange: @escaping () -> Void) {
         self.relay = relay
         self.configuration = configuration
         self.socksPort = socksPort
+        self.clearWebsiteData = clearWebsiteData
+        self.configureSession = configureSession
+        self.defaults = defaults
+        self.tunnelProbe = tunnelProbe ?? { [socksPort] gateway, _, completion in
+            DispatchQueue.global(qos: .utility).async {
+                guard Self.probeSocks5Handshake(port: socksPort) else {
+                    completion(.localUnavailable)
+                    return
+                }
+                guard let url = gateway.effectiveHealthCheckURL else {
+                    completion(.upstream(.unverified))
+                    return
+                }
+                let config = URLSessionConfiguration.ephemeral
+                config.connectionProxyDictionary = [
+                    kCFNetworkProxiesSOCKSEnable as String: true,
+                    kCFNetworkProxiesSOCKSProxy as String: UWConfig.loopbackHost,
+                    kCFNetworkProxiesSOCKSPort as String: Int(socksPort)
+                ]
+                config.timeoutIntervalForRequest = 5
+                config.timeoutIntervalForResource = 5
+                config.httpShouldSetCookies = false
+                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+                request.httpMethod = "GET"
+                let session = URLSession(configuration: config)
+                session.dataTask(with: request) { _, response, error in
+                    let http = response as? HTTPURLResponse
+                    completion(.upstream(error == nil && (200..<400).contains(http?.statusCode ?? 0)
+                                         ? .upstreamAvailable : .degraded))
+                    session.finishTasksAndInvalidate()
+                }.resume()
+            }
+        }
         self.onStateChange = onStateChange
         for gw in configuration.gateways {
             reloadKeychainCache(for: gw)
         }
     }
+
+    func logoutError(for gateway: UWGateway? = nil) -> String? {
+        logoutErrors[gateway ?? selectedGateway]
+    }
+
+    var isSigningOut: Bool { logoutOperations[selectedGateway] != nil }
 
     func inMemoryCachedSession(for gateway: UWGateway? = nil) -> StoredSession? {
         let gw = gateway ?? selectedGateway
@@ -116,7 +172,7 @@ final class TunnelRunner {
         readinessTimer = nil
 
         let gw = selectedGateway
-        if clearingWebDataGateways.contains(gw) || loggingOutGateways.contains(gw) {
+        if let operation = logoutOperations[gw], operation.webKitPending || operation.serverPending {
             state = .connecting
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                 guard let self, self.generation == gen, self.desiredConnected else { return }
@@ -139,7 +195,7 @@ final class TunnelRunner {
         }
     }
 
-    func disconnect(logoutOnServer: Bool = false) {
+    func disconnect(logoutOnServer: Bool = false, completion: ((Result<Void, NSError>) -> Void)? = nil) {
         generation &+= 1
         let gen = generation
         desiredConnected = false
@@ -156,33 +212,81 @@ final class TunnelRunner {
         activeLogin = nil
 
         let gw = selectedGateway
-        if logoutOnServer {
-            let hadSession = cachedSessions[gw]
-            if hadSession != nil { loggingOutGateways.insert(gw) }
-            cachedSessions.removeValue(forKey: gw)
-            _ = KeychainStore.clear(gateway: gw)
-            if clearingWebDataGateways.insert(gw).inserted {
-                WebLoginController.clearWebsiteData(for: gw) { [weak self] in
-                    self?.clearingWebDataGateways.remove(gw)
-                }
-            }
-            // A detach already in progress may have sent SIGHUP, or the process
-            // may have already exited. Use the saved cookie to log out in either case.
-            let intent: StopIntent = processGateway == gw ? .logout : .detach
-            stopCurrentProcess(intent: intent) { [weak self] in
-                guard let self else { return }
-                if let hadSession {
-                    self.sendServerHangup(session: hadSession, gateway: gw, expectedGeneration: gen)
-                }
-                guard self.generation == gen else { return }
-                self.state = .disconnected
-            }
-        } else {
+        guard logoutOnServer else {
             stopCurrentProcess(intent: .detach) { [weak self] in
                 guard let self, self.generation == gen else { return }
                 self.state = .disconnected
+                completion?(.success(()))
+            }
+            return
+        }
+
+        if let existing = logoutOperations[gw] {
+            if let completion { existing.completions.append(completion) }
+            return
+        }
+        let operation = LogoutOperation()
+        if let completion { operation.completions.append(completion) }
+        logoutOperations[gw] = operation
+        logoutErrors.removeValue(forKey: gw)
+        state = .signingOut
+        serverLogouts.enter()
+        let session = cachedSessions[gw]
+        cachedSessions.removeValue(forKey: gw)
+        if case .failure(let error) = KeychainStore.clear(gateway: gw) {
+            operation.failures.append("The saved session could not be deleted from Keychain (\(error.code)).")
+            if let session { cachedSessions[gw] = session }
+        }
+
+        clearWebsiteData(gw) { [weak self, weak operation] result in
+            DispatchQueue.main.async {
+                guard let self, let operation, self.logoutOperations[gw] === operation else { return }
+                operation.webKitPending = false
+                if case .failure(let error) = result {
+                    operation.failures.append("Browser sign-in data could not be cleared (\(error.code)).")
+                }
+                self.finishLogoutIfReady(gateway: gw, operation: operation)
             }
         }
+
+        // The saved cookie remains usable after a detach or a helper failure.
+        let intent: StopIntent = processGateway == gw ? .logout : .detach
+        stopCurrentProcess(intent: intent) { [weak self, weak operation] in
+            guard let self, let operation, self.logoutOperations[gw] === operation else { return }
+            guard let session else {
+                self.finishLogoutIfReady(gateway: gw, operation: operation)
+                return
+            }
+            operation.serverPending = true
+            self.sendServerHangup(session: session, gateway: gw) { [weak self, weak operation] result in
+                guard let self, let operation, self.logoutOperations[gw] === operation else { return }
+                operation.serverPending = false
+                if case .failure(let error) = result {
+                    operation.failures.append(error.localizedDescription)
+                }
+                self.finishLogoutIfReady(gateway: gw, operation: operation)
+            }
+        }
+    }
+
+    private func finishLogoutIfReady(gateway: UWGateway, operation: LogoutOperation) {
+        guard logoutOperations[gateway] === operation, !operation.webKitPending, !operation.serverPending,
+              processGateway != gateway || process == nil else { return }
+        logoutOperations.removeValue(forKey: gateway)
+        let result: Result<Void, NSError>
+        if operation.failures.isEmpty {
+            logoutErrors.removeValue(forKey: gateway)
+            if state == .signingOut { state = .disconnected }
+            result = .success(())
+        } else {
+            let message = operation.failures.joined(separator: " ")
+            logoutErrors[gateway] = message
+            if state == .signingOut { state = .error(message) }
+            result = .failure(NSError(domain: "com.blueagle.uwvpn.logout", code: 1,
+                                      userInfo: [NSLocalizedDescriptionKey: message]))
+        }
+        for completion in operation.completions { completion(result) }
+        serverLogouts.leave()
     }
 
     func quitAsync(completion: @escaping () -> Void) {
@@ -262,7 +366,10 @@ final class TunnelRunner {
         socksHealthTimer?.invalidate()
         socksHealthTimer = nil
         socksHealthProbe = nil
+        socksHealthTimeout?.cancel()
+        socksHealthTimeout = nil
         socksHealthFailures = 0
+        upstreamHealthFailures = 0
         refreshSessionAfterProbe = false
     }
 
@@ -273,36 +380,59 @@ final class TunnelRunner {
         guard socksHealthProbe == nil else { return }
         let gen = generation
         let probe = UUID()
+        let gw = selectedGateway
         socksHealthProbe = probe
-        let port = socksPort
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let ok = Self.probeSocks5Handshake(port: port)
+        let timeoutResult: TunnelProbeResult = gw.effectiveHealthCheckURL == nil ? .localUnavailable : .upstream(.degraded)
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.finishSocksHealthProbe(probe: probe, result: timeoutResult,
+                                         expectedGeneration: gen, process: proc, gateway: gw)
+        }
+        socksHealthTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: timeout)
+        tunnelProbe(gw, socksPort) { [weak self] result in
             DispatchQueue.main.async {
-                guard let self, self.socksHealthProbe == probe else { return }
-                self.socksHealthProbe = nil
-                guard self.generation == gen, self.process === proc, proc.isRunning,
-                      self.desiredConnected, self.state.isConnected, self.stopIntent == .none else { return }
-                if ok {
-                    self.socksHealthFailures = 0
-                    if case .connected(let since) = self.state, Date().timeIntervalSince(since) >= 60 {
-                        self.reconnectAttempts = 0
-                    }
-                    if self.refreshSessionAfterProbe {
-                        self.refreshSessionAfterProbe = false
-                        self.keepaliveTask?.cancel()
-                        self.keepaliveTask = nil
-                        self.keepaliveRequest = nil
-                        self.performKeepalive(expectedGeneration: gen)
-                    }
-                    return
-                }
-
-                self.socksHealthFailures += 1
-                guard self.socksHealthFailures >= 2 else { return }
-                Self.logger.error("SOCKS5 stopped responding while OpenConnect was running. Reconnecting with the saved session.")
-                self.retryAfterStopping(expectedGeneration: gen)
+                self?.finishSocksHealthProbe(probe: probe, result: result,
+                                             expectedGeneration: gen, process: proc, gateway: gw)
             }
         }
+    }
+
+    private func finishSocksHealthProbe(probe: UUID, result: TunnelProbeResult,
+                                        expectedGeneration gen: UInt64, process proc: Process, gateway: UWGateway) {
+        guard socksHealthProbe == probe else { return }
+        socksHealthProbe = nil
+        socksHealthTimeout?.cancel()
+        socksHealthTimeout = nil
+        guard generation == gen, process === proc, proc.isRunning,
+              desiredConnected, state.isConnected, stopIntent == .none, selectedGateway == gateway else { return }
+        if case .upstream(let health) = result {
+            socksHealthFailures = 0
+            upstreamHealthFailures = health == .degraded ? upstreamHealthFailures + 1 : 0
+            if case .connected(let since, _) = state {
+                state = .connected(since: since, health: health)
+                if health == .upstreamAvailable && Date().timeIntervalSince(since) >= 60 {
+                    reconnectAttempts = 0
+                }
+            }
+            if health != .degraded, refreshSessionAfterProbe {
+                refreshSessionAfterProbe = false
+                keepaliveTask?.cancel()
+                keepaliveTask = nil
+                keepaliveRequest = nil
+                performKeepalive(expectedGeneration: gen)
+            }
+            guard upstreamHealthFailures < 3 else {
+                Self.logger.error("The upstream health check failed repeatedly. Reconnecting with the saved session.")
+                retryAfterStopping(expectedGeneration: gen)
+                return
+            }
+            return
+        }
+
+        socksHealthFailures += 1
+        guard socksHealthFailures >= 2 else { return }
+        Self.logger.error("SOCKS5 stopped responding while OpenConnect was running. Reconnecting with the saved session.")
+        retryAfterStopping(expectedGeneration: gen)
     }
 
     private func retryAfterStopping(expectedGeneration gen: UInt64) {
@@ -492,7 +622,7 @@ final class TunnelRunner {
                     return
                 }
                 if ready {
-                    self.state = .connected(since: Date())
+                    self.state = .connected(since: Date(), health: gateway.effectiveHealthCheckURL == nil ? .unverified : .localReady)
                     self.startSocksHealthMonitoring()
                     self.startKeepaliveTimer(expectedGeneration: gen)
                     if gateway.publishesSplitRules {
@@ -536,7 +666,7 @@ final class TunnelRunner {
         for waiter in waiters { waiter() }
 
         if activeStopIntent != .none || generation != procGeneration || !desiredConnected || selectedGateway != gateway {
-            if !desiredConnected && waiters.isEmpty {
+            if !desiredConnected && waiters.isEmpty && logoutOperations.isEmpty {
                 state = .disconnected
             }
             return
@@ -634,6 +764,7 @@ final class TunnelRunner {
         config.timeoutIntervalForRequest = 10
         config.timeoutIntervalForResource = 12
         config.httpShouldSetCookies = false
+        configureSession(config)
         let s = URLSession(configuration: config)
         urlSession = s
         return s
@@ -703,32 +834,36 @@ final class TunnelRunner {
         task.resume()
     }
 
-    private func sendServerHangup(session: StoredSession, gateway: UWGateway, expectedGeneration gen: UInt64) {
+    private func sendServerHangup(session: StoredSession, gateway: UWGateway,
+                                  completion: @escaping (Result<Void, NSError>) -> Void) {
         let url = gateway.gatewayURL.appendingPathComponent("vdesk/hangup.php3")
         var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
         comps?.queryItems = [URLQueryItem(name: "hangup_error", value: "1")]
         guard let hangupURL = comps?.url else {
-            loggingOutGateways.remove(gateway)
+            completion(.failure(NSError(domain: "com.blueagle.uwvpn.logout", code: 1)))
             return
         }
         var req = URLRequest(url: hangupURL)
         req.setValue(UWConfig.linuxUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue(session.cookieHeader, forHTTPHeaderField: "Cookie")
-        let pending = serverLogouts
-        pending.enter()
-        managedURLSession().dataTask(with: req) { [weak self] _, response, error in
+        managedURLSession().dataTask(with: req) { data, response, error in
             let http = response as? HTTPURLResponse
-            let status = http?.statusCode ?? 0
+            let fields = http?.allHeaderFields as? [String: String] ?? [:]
+            let cookies = HTTPCookie.cookies(withResponseHeaderFields: fields, for: hangupURL)
+            let deleted = cookies.contains {
+                ["MRHSession", "F5_ST"].contains($0.name) && $0.value == "deleted"
+            }
+            let body = String(data: data ?? Data(), encoding: .utf8) ?? ""
             let confirmed = error == nil && http?.url?.host?.lowercased() == gateway.gatewayHost &&
-                (200..<400).contains(status)
+                (200..<300).contains(http?.statusCode ?? 0) && deleted
             DispatchQueue.main.async {
-                defer { pending.leave() }
-                guard let self else { return }
-                self.loggingOutGateways.remove(gateway)
-                guard !confirmed else { return }
-                Self.logger.error("Could not confirm F5 server logout.")
-                guard self.generation == gen else { return }
-                self.state = .error("Local session cleared. Server sign-out could not be confirmed.")
+                if confirmed {
+                    completion(.success(()))
+                } else {
+                    Self.logger.error("F5 server logout was not confirmed by an explicit session-deletion cookie. Response bytes: \(body.utf8.count, privacy: .public)")
+                    completion(.failure(NSError(domain: "com.blueagle.uwvpn.logout", code: 2,
+                                                userInfo: [NSLocalizedDescriptionKey: "F5 server sign-out could not be confirmed."])))
+                }
             }
         }.resume()
     }
@@ -736,29 +871,37 @@ final class TunnelRunner {
     func testConnection(completion: @escaping (String) -> Void) {
         let gw = selectedGateway
         let port = socksPort
-        DispatchQueue.global(qos: .userInitiated).async {
-            guard Self.probeSocks5Handshake(port: port) else {
-                DispatchQueue.main.async {
-                    completion("Not connected (SOCKS5 \(UWConfig.loopbackHost):\(port) did not respond).")
-                }
+        tunnelProbe(gw, port) { result in
+            let health: String
+            switch result {
+            case .localUnavailable:
+                completion("Not connected (SOCKS5 \(UWConfig.loopbackHost):\(port) did not respond).")
                 return
+            case .upstream(.unverified):
+                health = "Upstream health test: Unverified (no healthCheckURL configured)"
+            case .upstream(.degraded):
+                health = "Upstream health test (\(gw.effectiveHealthCheckURL!.absoluteString)): Failed"
+            case .upstream(.upstreamAvailable):
+                health = "Upstream health test (\(gw.effectiveHealthCheckURL!.absoluteString)): Available"
+            case .upstream(.localReady):
+                health = "Upstream health test: Local proxy ready"
             }
-
-            func curlViaSocks(_ url: String) -> (Int32, String) {
+            DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
                 let out = Pipe()
                 let err = Pipe()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-                proc.arguments = ["-4", "--noproxy", "", "--proxy", "socks5h://\(UWConfig.loopbackHost):\(port)", "-fsSL", "--max-time", "10", url]
+                proc.arguments = ["-4", "--noproxy", "", "--proxy", "socks5h://\(UWConfig.loopbackHost):\(port)", "-fsSL", "--max-time", "10", UWConfig.publicIPTestURL]
                 proc.standardOutput = out
                 proc.standardError = err
+                var ipCode: Int32 = -1
+                var ipBody = ""
                 do {
                     try proc.run()
-                    var outData = Data()
                     let group = DispatchGroup()
                     group.enter()
                     DispatchQueue.global(qos: .utility).async {
-                        outData = out.fileHandleForReading.readData(ofLength: 65536)
+                        ipBody = String(data: out.fileHandleForReading.readData(ofLength: 65536), encoding: .utf8) ?? ""
                         group.leave()
                     }
                     group.enter()
@@ -768,33 +911,19 @@ final class TunnelRunner {
                     }
                     proc.waitUntilExit()
                     group.wait()
-                    return (proc.terminationStatus, String(data: outData, encoding: .utf8) ?? "")
-                } catch {
-                    return (-1, "")
+                    ipCode = proc.terminationStatus
+                } catch {}
+                let trimmedIP = ipBody.trimmingCharacters(in: .whitespacesAndNewlines)
+                let ipLine: String
+                if ipCode == 0 && !trimmedIP.isEmpty {
+                    ipLine = "Public egress via VPN: \(trimmedIP)"
+                } else if gw.publishesSplitRules {
+                    ipLine = "Public egress via VPN: Unavailable (the gateway may restrict public traffic)"
+                } else {
+                    ipLine = "Public egress via VPN: Failed (exit \(ipCode))"
                 }
+                DispatchQueue.main.async { completion("Gateway: \(gw.title)\n\(health)\n\(ipLine)") }
             }
-
-            var lines = ["Gateway: \(gw.title)"]
-            if gw.isUWPreset {
-                let (uwCode, uwBody) = curlViaSocks(UWConfig.campusTestURL)
-                lines.append(uwCode == 0 && uwBody.contains("Success!")
-                             ? "Campus resource test: Success!"
-                             : "Campus resource test: Failed (exit \(uwCode))")
-            }
-
-            let (ipCode, ipBody) = curlViaSocks(UWConfig.publicIPTestURL)
-            let trimmedIP = ipBody.trimmingCharacters(in: .whitespacesAndNewlines)
-            let ipLine: String
-            if ipCode == 0 && !trimmedIP.isEmpty {
-                ipLine = "Public egress via VPN: \(trimmedIP)"
-            } else if gw.publishesSplitRules {
-                ipLine = "Public egress via VPN: Unavailable (the gateway may restrict public traffic)"
-            } else {
-                ipLine = "Public egress via VPN: Failed (exit \(ipCode))"
-            }
-
-            let summary = (lines + [ipLine]).joined(separator: "\n")
-            DispatchQueue.main.async { completion(summary) }
         }
     }
 
