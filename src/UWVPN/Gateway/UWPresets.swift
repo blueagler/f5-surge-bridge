@@ -7,7 +7,8 @@ enum UWPresets {
     static let healthURL = URL(string: "https://husky-onnet-test.uw.edu/vpn-test/")!
     static func confirmsVPN(_ response: Data) -> Bool {
         let page = String(decoding: response, as: UTF8.self)
-        return page.localizedCaseInsensitiveContains("Congratulations!") && !page.localizedCaseInsensitiveContains("not connected")
+        let success = page.localizedCaseInsensitiveContains("Success!") || page.localizedCaseInsensitiveContains("Congratulations!")
+        return success && !page.localizedCaseInsensitiveContains("not connected")
     }
     static let dns = ["1.1.1.1", "2606:4700:4700::1111", "8.8.8.8"]
     static let configuration = GatewayConfiguration(defaultGateway: "all", gateways: [.allInternet, .campusOnly], directHosts: ["idp.u.washington.edu"])

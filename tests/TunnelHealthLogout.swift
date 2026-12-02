@@ -89,6 +89,7 @@ struct TunnelHealthLogout {
         precondition(loaded.gateways[0].effectiveHealthCheckURL?.host == "health.example.com")
         precondition(UWGateway.allInternet.effectiveHealthCheckURL == UWPresets.healthURL)
         precondition(UWGateway.campusOnly.effectiveHealthCheckURL == UWPresets.healthURL)
+        precondition(UWPresets.confirmsVPN(Data("<h1>Test Result</h1><p><em>Success!</em></p>".utf8)))
         precondition(UWPresets.confirmsVPN(Data("<p>Congratulations! You are connected to Husky OnNet.</p>".utf8)))
         precondition(!UWPresets.confirmsVPN(Data("<p>You are not connected to the Husky OnNet VPN.</p>".utf8)))
         precondition(!UWPresets.confirmsVPN(Data()))
