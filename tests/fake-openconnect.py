@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 import os
+import shlex
 import signal
 import socket
 import sys
+import uuid
 
 sys.stdin.readline()
+script = next(arg.removeprefix("--script=") for arg in sys.argv if arg.startswith("--script="))
+verb, bridge, gateway, port, *run = shlex.split(script)
+assert verb == "exec" and bridge.endswith("/tun-bridge.sh") and gateway == "fixture"
+assert port == os.environ["UWVPN_FIXTURE_PORT"]
+assert len(run) <= 1 and (not run or str(uuid.UUID(run[0])) == run[0])
 parent = os.getpid()
 with socket.socket() as listener:
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -39,6 +46,8 @@ with socket.socket() as listener:
     os.close(ready)
     with open(os.environ["UWVPN_FIXTURE_PIDS"], "w", encoding="utf-8") as record:
         print(parent, child, file=record)
+    with open(os.environ["UWVPN_FIXTURE_PIDS"] + ".run", "w", encoding="utf-8") as record:
+        print(run[0] if run else "disabled", file=record)
     os.write(release, b"1")
     os.close(release)
     while True:

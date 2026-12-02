@@ -27,6 +27,7 @@ struct TunnelRecovery {
         }
 
         let healthOnly = CommandLine.arguments.contains("--health")
+        let runFile = URL(fileURLWithPath: fixture.path + ".run")
         let occupied = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         if !healthOnly {
             precondition(occupied >= 0)
@@ -43,17 +44,23 @@ struct TunnelRecovery {
             precondition(bound == 0 && Darwin.listen(occupied, 1) == 0)
         }
 
-        let relay = GatewayRelay(gateways: GatewayConfiguration.presets.gateways)
+        let gateway = UWGateway(id: "fixture", name: "Fixture", gatewayURL: URL(string: "https://vpn.example.test/")!,
+                                splitRules: !healthOnly, healthCheckURL: URL(string: "https://health.example.test/"))
+        let configuration = GatewayConfiguration(defaultGateway: gateway.id, gateways: [gateway], directHosts: nil)
+        let relay = GatewayRelay(gateways: configuration.gateways)
+        let endpoints = EndpointTable(routes: [gateway.id: GatewayRoute(gateway: gateway, port: port)], issues: [:], warnings: [])
         var original = [Int32]()
+        var originalRun: String?
         var sawRecovery = false
         var sawOccupied = false
         var runner: TunnelRunner!
-        runner = TunnelRunner(relay: relay, configuration: .presets, socksPort: port) {
+        runner = TunnelRunner(relay: relay, configuration: configuration, endpoints: endpoints) {
             if healthOnly {
                 if case .connected(_, .degraded) = runner.state, original.isEmpty {
                     original = try! String(contentsOf: fixture, encoding: .utf8)
                         .split(whereSeparator: \.isWhitespace).compactMap { Int32($0) }
                     precondition(original.count == 2)
+                    precondition(try! String(contentsOf: runFile, encoding: .utf8) == "disabled\n")
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                         precondition(kill(original[0], 0) == 0)
                         print("Silent upstream reported degraded without reconnecting")
@@ -64,20 +71,28 @@ struct TunnelRecovery {
             }
             switch runner.state {
             case .connected:
+                guard let activeRun = runner.currentRuleRun else { return }
                 let current = try! String(contentsOf: fixture, encoding: .utf8)
                     .split(whereSeparator: \.isWhitespace).compactMap { Int32($0) }
                 precondition(current.count == 2)
+                let run = try! String(contentsOf: runFile, encoding: .utf8).trimmingCharacters(in: .newlines)
+                precondition(activeRun.id == run)
                 if original.isEmpty {
                     precondition(sawOccupied)
                     original = current
+                    originalRun = run
                     precondition(kill(current[1], SIGKILL) == 0)
                     precondition(kill(current[0], 0) == 0)
                 } else {
                     precondition(sawRecovery && current[0] != original[0] && current[1] != original[1])
+                    precondition(run != originalRun)
                     print("Recovered the SOCKS5 listener with the cached session")
                     runner.quitAsync { exit(0) }
                 }
             case .reconnecting where original.isEmpty:
+                sawOccupied = true
+            case .portOccupied(let occupied) where original.isEmpty:
+                precondition(occupied == port)
                 sawOccupied = true
             case .reconnecting where !sawRecovery:
                 precondition(original.count == 2 && kill(original[0], 0) == 0)

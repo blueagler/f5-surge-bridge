@@ -9,31 +9,30 @@ struct UWGateway: Codable, Hashable {
     let splitRules: Bool?
     var fallbackDNSServers: [String]? = nil
     let healthCheckURL: URL?
+    let splitPolicy: String?
 
-    init(id: String, name: String, gatewayURL: URL, splitRules: Bool?, healthCheckURL: URL? = nil) {
+    init(id: String, name: String, gatewayURL: URL, splitRules: Bool?, healthCheckURL: URL? = nil, splitPolicy: String? = nil) {
         self.id = id
         self.name = name
         self.gatewayURL = gatewayURL
         self.splitRules = splitRules
         self.healthCheckURL = healthCheckURL
+        self.splitPolicy = splitPolicy
     }
-
-    static let allInternet = UWGateway(id: "all", name: "All Internet", gatewayURL: URL(string: "https://huskyonnet-ns.uw.edu/")!, splitRules: false, healthCheckURL: nil)
-    static let campusOnly = UWGateway(id: "campus", name: "Campus Only", gatewayURL: URL(string: "https://huskyonnet.uw.edu/")!, splitRules: true, healthCheckURL: nil)
 
     var title: String { "\(name) (\(gatewayHost))" }
     var shortLabel: String { name }
     var publishesSplitRules: Bool { splitRules == true }
-    var isUWPreset: Bool { [Self.allInternet.gatewayHost, Self.campusOnly.gatewayHost].contains(gatewayHost) }
+    var isUWPreset: Bool { usesUWRoute }
     var usesUWRoute: Bool {
         (id == Self.allInternet.id && gatewayHost == Self.allInternet.gatewayHost) ||
         (id == Self.campusOnly.id && gatewayHost == Self.campusOnly.gatewayHost)
     }
     var gatewayDNSFallback: [String] {
-        fallbackDNSServers ?? (usesUWRoute ? ["1.1.1.1", "2606:4700:4700::1111", "8.8.8.8"] : [])
+        fallbackDNSServers ?? (usesUWRoute ? UWPresets.dns : [])
     }
     var effectiveHealthCheckURL: URL? {
-        healthCheckURL ?? (usesUWRoute ? URL(string: UWConfig.campusTestURL) : nil)
+        healthCheckURL ?? (usesUWRoute ? UWPresets.healthURL : nil)
     }
     var ruleFileStem: String { "uw-\(webStoreUUID.uuidString.lowercased())" }
 
@@ -54,28 +53,28 @@ struct GatewayRoute: Hashable {
     let socksPort: UInt16
     let policyName: String
     let splitPolicyName: String
+    let splitPolicy: String?
+    var usesCustomFallback: Bool { !gateway.usesUWRoute && splitPolicy == splitPolicyName && gateway.splitPolicy == nil }
+    var endpoint: String { policyName }
 
-    var usesCustomFallback: Bool {
-        !gateway.usesUWRoute && gateway.publishesSplitRules && gateway.effectiveHealthCheckURL != nil
-    }
-
-    var splitPolicy: String {
-        gateway.usesUWRoute || usesCustomFallback ? splitPolicyName : policyName
-    }
-
-    init(gateway: UWGateway) {
+    init(gateway: UWGateway, port: UInt16? = nil, legacyPolicy: String? = nil, unresolvedPolicy: Bool = false) {
         self.gateway = gateway
         if gateway.usesUWRoute {
-            socksPort = UWConfig.socksPort
-            policyName = "UW-VPN"
-            splitPolicyName = "UW-Campus"
+            socksPort = UWPresets.port
+            policyName = UWPresets.proxy
+            splitPolicyName = UWPresets.group
         } else {
             let offset = SHA256.hash(data: Data(gateway.sessionAccount.utf8)).prefix(4)
                 .reduce(UInt32(0)) { $0 << 8 | UInt32($1) } % 48000
-            socksPort = UInt16(12000 + offset)
+            socksPort = port ?? UInt16(12000 + offset)
             let suffix = gateway.webStoreUUID.uuidString
             policyName = "UWVPN-\(suffix)"
             splitPolicyName = "\(policyName)-Split"
+        }
+        if gateway.usesUWRoute {
+            splitPolicy = splitPolicyName
+        } else {
+            splitPolicy = gateway.splitPolicy ?? legacyPolicy ?? (unresolvedPolicy ? nil : policyName)
         }
     }
 }
@@ -85,13 +84,10 @@ struct GatewayConfiguration: Codable {
     let gateways: [UWGateway]
     let directHosts: [String]?
 
-    static let presets = GatewayConfiguration(defaultGateway: "all", gateways: [.allInternet, .campusOnly], directHosts: ["idp.u.washington.edu"])
+    static let presets = UWPresets.configuration
     static let file = UWConfig.supportDirectory.appendingPathComponent("config.json")
 
     var defaultSelection: UWGateway { gateways.first { $0.id == defaultGateway }! }
-    var routes: [String: GatewayRoute] {
-        Dictionary(uniqueKeysWithValues: gateways.map { ($0.id, GatewayRoute(gateway: $0)) })
-    }
     var bypassHosts: [String] { Array(Set((gateways.map(\.gatewayHost) + (directHosts ?? [])).map { $0.lowercased() })).sorted() }
 
     static func load(from file: URL = Self.file) throws -> GatewayConfiguration {
@@ -113,7 +109,7 @@ struct GatewayConfiguration: Codable {
         } catch let error as CocoaError where error.code == .fileWriteFileExists {}
     }
 
-    private func validated() throws -> Self {
+    func validated() throws -> Self {
         var ids = Set<String>()
         var dnsPolicies: [String: [String]] = [:]
         for gateway in gateways {
@@ -145,15 +141,15 @@ struct GatewayConfiguration: Codable {
                     throw ConfigurationError("Invalid healthCheckURL for \(gateway.id). Use an HTTPS URL without credentials or a fragment.")
                 }
             }
+            if let policy = gateway.splitPolicy, !Self.isPolicyName(policy) {
+                throw ConfigurationError("Invalid splitPolicy for \(gateway.id). Use one Surge policy name.")
+            }
         }
         guard ids.contains(defaultGateway) else { throw ConfigurationError("defaultGateway must match a gateway ID.") }
-        let routes = gateways.map(GatewayRoute.init)
+        let routes = gateways.map { GatewayRoute(gateway: $0) }
         for (index, route) in routes.enumerated() {
             for other in routes.dropFirst(index + 1) {
                 let canonicalUWPair = route.gateway.usesUWRoute && other.gateway.usesUWRoute
-                guard route.socksPort != other.socksPort || canonicalUWPair else {
-                    throw ConfigurationError("Gateways \(route.gateway.id) and \(other.gateway.id) have the same SOCKS port \(route.socksPort). Change one gateway ID.")
-                }
                 guard route.policyName != other.policyName || canonicalUWPair,
                       route.splitPolicyName != other.splitPolicyName || canonicalUWPair,
                       route.policyName != other.splitPolicyName, route.splitPolicyName != other.policyName else {
@@ -167,6 +163,12 @@ struct GatewayConfiguration: Codable {
         return self
     }
 
+    static func isPolicyName(_ value: String) -> Bool {
+        !value.isEmpty && value == value.trimmingCharacters(in: .whitespacesAndNewlines) &&
+        !value.contains(",") && value.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil &&
+        !value.contains("#!")
+    }
+
     private static func isHostname(_ host: String) -> Bool {
         !host.isEmpty && host.utf8.count <= 253 && host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy {
             $0.range(of: "^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$", options: .regularExpression) != nil
@@ -178,110 +180,4 @@ struct ConfigurationError: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
-}
-
-struct StoredSession: Codable, Equatable {
-    var sessionID: String
-    var f5ST: String
-    var expiresAt: TimeInterval?
-    var savedAt: TimeInterval
-
-    var cookieHeader: String {
-        "MRHSession=\(sessionID); F5_ST=\(f5ST)"
-    }
-
-    var isValidNow: Bool {
-        guard Self.isValidToken(sessionID), Self.isValidToken(f5ST),
-              cookieHeader.utf8.count <= UWConfig.maxCookieHeaderBytes else {
-            return false
-        }
-        if let expiresAt {
-            return expiresAt.isFinite && expiresAt > Date().timeIntervalSince1970 + UWConfig.expirySafetyMargin
-        }
-        return true
-    }
-
-    var remainingDescription: String? {
-        guard let expiresAt, expiresAt.isFinite else { return nil }
-        let delta = max(0, expiresAt - Date().timeIntervalSince1970)
-        let capped = min(delta, 365 * 24 * 3600)
-        let totalMinutes = Int(capped) / 60
-        let hours = totalMinutes / 60
-        let minutes = totalMinutes % 60
-        if hours > 0 { return "\(hours)h \(minutes)m" }
-        return "\(minutes)m"
-    }
-
-    static func isValidToken(_ value: String) -> Bool {
-        !value.isEmpty &&
-        value != "deleted" &&
-        value.utf8.count <= 2048 &&
-        value.utf8.allSatisfy { (0x21...0x7E).contains($0) && $0 != 0x3B }
-    }
-
-    static func parseF5STExpiration(_ value: String) -> TimeInterval? {
-        // F5 session timeout cookie format (F5 K15387): 1z1z1z<start_epoch_sec>z<duration_sec>
-        let parts = value.split(separator: "z", omittingEmptySubsequences: false)
-        guard parts.count >= 5,
-              let start = UInt64(parts[3]),
-              let duration = UInt64(parts[4]),
-              start > 0, duration > 0 else {
-            return nil
-        }
-        let (sum, overflow) = start.addingReportingOverflow(duration)
-        guard !overflow else { return nil }
-        return TimeInterval(sum)
-    }
-}
-
-enum TunnelHealth: Equatable {
-    case localReady
-    case upstreamAvailable
-    case degraded
-    case unverified
-}
-
-enum TunnelProbeResult: Equatable {
-    case localUnavailable
-    case upstream(TunnelHealth)
-}
-
-enum TunnelState: Equatable {
-    case disconnected
-    case authenticating
-    case connecting
-    case connected(since: Date, health: TunnelHealth = .localReady)
-    case signingOut
-    case reconnecting(attempt: Int)
-    case error(String)
-
-    var isConnected: Bool {
-        if case .connected = self { return true }
-        return false
-    }
-
-    var isBusyOrUp: Bool {
-        switch self {
-        case .authenticating, .connecting, .connected, .signingOut, .reconnecting:
-            return true
-        case .disconnected, .error:
-            return false
-        }
-    }
-}
-
-enum UWConfig {
-    static let socksPort: UInt16 = 11080
-    static let loopbackHost = "127.0.0.1"
-    static let httpsPort: UInt16 = 443
-    static let dnsPort: UInt16 = 53
-    static let maxCookieHeaderBytes = 3840
-    static let expirySafetyMargin: TimeInterval = 60
-    static let keepaliveInterval: TimeInterval = 480
-    static let openconnectReconnectTimeoutSec = 300
-    static let maxReconnectBackoffSec: TimeInterval = 30
-    static let linuxUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    static let campusTestURL = "https://husky-onnet-test.uw.edu/vpn-test/"
-    static let surgeCLIPath = "/Applications/Surge.app/Contents/Applications/surge-cli"
-    static let supportDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/UWVPN")
 }

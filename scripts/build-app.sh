@@ -7,6 +7,8 @@ helpers_dir="${2:-$repo_root/build/helpers-$arch}"
 app_out="${3:-$repo_root/dist/UWVPN.app}"
 src_dir="$repo_root/src/UWVPN"
 source "$repo_root/scripts/build-common.zsh"
+source "$repo_root/scripts/swift-sources.zsh"
+uwvpn_swift_sources "$src_dir"
 min_macos=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$src_dir/Info.plist")
 
 case "$arch" in
@@ -76,7 +78,7 @@ cp "$repo_root/LICENSE" "$licenses_dir/UWVPN.txt"
 xcrun swiftc -target "${arch}-apple-macos${min_macos}" -swift-version 5 -warnings-as-errors -O \
     -framework AppKit -framework Network -framework WebKit -framework Security -framework ServiceManagement \
     -o "$app_out/Contents/MacOS/UWVPN" \
-    "$src_dir/"*.swift(N)
+    "${uwvpn_sources[@]}"
 
 for bin in "$app_out/Contents/MacOS/UWVPN" "$app_out/Contents/Resources/bin/"{openconnect,tun-socks}; do
     if otool -L "$bin" | tail -n +2 | grep -qvE '^[[:space:]]+(/usr/lib/|/System/)'; then

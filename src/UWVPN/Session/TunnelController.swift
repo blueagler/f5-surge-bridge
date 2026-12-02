@@ -30,14 +30,33 @@ final class TunnelRunner {
         case detach
     }
 
-    private let relay: GatewayRelay
-    private let configuration: GatewayConfiguration
-    private let socksPortOverride: UInt16?
+    private var relay: GatewayRelay
+    private var configuration: GatewayConfiguration
+    private var endpoints: EndpointTable
     private let tunnelProbe: (UWGateway, UInt16, @escaping (TunnelProbeResult) -> Void) -> Void
     private let onStateChange: () -> Void
 
-    var socksPort: UInt16 {
-        socksPortOverride ?? configuration.routes[selectedGateway.id]!.socksPort
+    var selectedRoute: GatewayRoute? { endpoints.route(for: selectedGateway) }
+    var selectionIssue: String? { endpoints.issues[selectedGateway.id] }
+    var wantsConnection: Bool { desiredConnected }
+    var currentRuleRun: RuleRun? {
+        guard desiredConnected, selectedGateway.publishesSplitRules, stopIntent == .none, processGateway == selectedGateway,
+              let child, child.process.isRunning else { return nil }
+        return RuleRun(id: child.id, process: child.process)
+    }
+
+    func reconfigure(relay: GatewayRelay, configuration: GatewayConfiguration, endpoints: EndpointTable) {
+        precondition(child == nil && logoutOperations.isEmpty)
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
+        self.relay = relay
+        self.configuration = configuration
+        self.endpoints = endpoints
+        let accounts = Set(configuration.gateways.map(\.sessionAccount))
+        cachedSessions = cachedSessions.filter { accounts.contains($0.key) }
+        logoutErrors = logoutErrors.filter { accounts.contains($0.key) }
+        for gateway in configuration.gateways { reloadKeychainCache(for: gateway) }
+        state = .disconnected
     }
 
     private(set) var state: TunnelState = .disconnected {
@@ -45,7 +64,8 @@ final class TunnelRunner {
     }
 
     private var generation: UInt64 = 0
-    private var process: Process?
+    private var child: OpenConnectProcess?
+    private var process: Process? { child?.process }
     private var processGateway: UWGateway?
     private var stopIntent: StopIntent = .none
     private var stopKillTimer: DispatchWorkItem?
@@ -62,9 +82,9 @@ final class TunnelRunner {
     private var keepaliveTask: URLSessionDataTask?
     private var keepaliveRequest: UUID?
     private var activeLogin: WebLoginController?
-    private var logoutOperations: [UWGateway: LogoutOperation] = [:]
-    private var logoutErrors: [UWGateway: String] = [:]
-    private var cachedSessions: [UWGateway: StoredSession] = [:]
+    private var logoutOperations: [String: LogoutOperation] = [:]
+    private var logoutErrors: [String: String] = [:]
+    private var cachedSessions: [String: StoredSession] = [:]
     private let serverLogouts = DispatchGroup()
     private var urlSession: URLSession?
     private let clearWebsiteData: (UWGateway, @escaping (Result<Void, NSError>) -> Void) -> Void
@@ -74,12 +94,6 @@ final class TunnelRunner {
     private var networkOnline = true
     private var lastPhysicalInterface: String?
     private var reconnectAttempts = 0
-    private let surgeReload = SurgeReloadCoordinator { completion in
-        DispatchQueue.global(qos: .utility).async {
-            let succeeded = (try? SurgeModule.reload()) != nil
-            completion(succeeded)
-        }
-    }
 
     private let defaults: UserDefaults
     private let selectedGatewayKey = "selectedGateway"
@@ -115,7 +129,7 @@ final class TunnelRunner {
         }
     }
 
-    init(relay: GatewayRelay, configuration: GatewayConfiguration, socksPort: UInt16? = nil,
+    init(relay: GatewayRelay, configuration: GatewayConfiguration, endpoints: EndpointTable,
          clearWebsiteData: @escaping (UWGateway, @escaping (Result<Void, NSError>) -> Void) -> Void = WebLoginController.clearWebsiteData,
          tunnelProbe: ((UWGateway, UInt16, @escaping (TunnelProbeResult) -> Void) -> Void)? = nil,
          configureSession: @escaping (URLSessionConfiguration) -> Void = { _ in },
@@ -123,7 +137,7 @@ final class TunnelRunner {
          onStateChange: @escaping () -> Void) {
         self.relay = relay
         self.configuration = configuration
-        self.socksPortOverride = socksPort
+        self.endpoints = endpoints
         self.clearWebsiteData = clearWebsiteData
         self.configureSession = configureSession
         self.defaults = defaults
@@ -159,20 +173,24 @@ final class TunnelRunner {
     }
 
     func logoutError(for gateway: UWGateway? = nil) -> String? {
-        logoutErrors[gateway ?? selectedGateway]
+        logoutErrors[(gateway ?? selectedGateway).sessionAccount]
     }
 
-    var isSigningOut: Bool { logoutOperations[selectedGateway] != nil }
+    var isSigningOut: Bool { logoutOperations[selectedGateway.sessionAccount] != nil }
 
     func inMemoryCachedSession(for gateway: UWGateway? = nil) -> StoredSession? {
         let gw = gateway ?? selectedGateway
-        guard let session = cachedSessions[gw], session.isValidNow else {
+        guard let session = cachedSessions[gw.sessionAccount], session.isValidNow else {
             return nil
         }
         return session
     }
 
     func connect(forceLogin: Bool = false) {
+        guard selectedRoute != nil else {
+            state = .error(selectionIssue ?? "No verified SOCKS binding for this gateway.")
+            return
+        }
         generation &+= 1
         let gen = generation
         desiredConnected = true
@@ -186,7 +204,7 @@ final class TunnelRunner {
         readinessTimer = nil
 
         let gw = selectedGateway
-        if let operation = logoutOperations[gw] {
+        if let operation = logoutOperations[gw.sessionAccount] {
             state = .connecting
             operation.completions.append { [weak self] _ in
                 guard let self, self.generation == gen, self.desiredConnected else { return }
@@ -235,18 +253,18 @@ final class TunnelRunner {
             return
         }
 
-        if let existing = logoutOperations[gw] {
+        if let existing = logoutOperations[gw.sessionAccount] {
             if let completion { existing.completions.append(completion) }
             return
         }
         let operation = LogoutOperation()
         if let completion { operation.completions.append(completion) }
-        logoutOperations[gw] = operation
-        logoutErrors.removeValue(forKey: gw)
+        logoutOperations[gw.sessionAccount] = operation
+        logoutErrors.removeValue(forKey: gw.sessionAccount)
         state = .signingOut
         serverLogouts.enter()
-        let session = cachedSessions[gw]
-        cachedSessions.removeValue(forKey: gw)
+        let session = cachedSessions[gw.sessionAccount]
+        cachedSessions.removeValue(forKey: gw.sessionAccount)
         defaults.set(true, forKey: sessionRevocationKey(gw))
         if case .failure(let error) = KeychainStore.clear(gateway: gw) {
             operation.failures.append("The saved session could not be deleted from Keychain (\(error.code)).")
@@ -256,7 +274,7 @@ final class TunnelRunner {
 
         let finishWebCleanup: (Result<Void, NSError>) -> Void = { [weak self, weak operation] result in
             DispatchQueue.main.async {
-                guard let self, let operation, operation.webKitPending, self.logoutOperations[gw] === operation else { return }
+                guard let self, let operation, operation.webKitPending, self.logoutOperations[gw.sessionAccount] === operation else { return }
                 operation.webKitPending = false
                 if case .failure(let error) = result {
                     operation.failures.append("Browser sign-in data could not be cleared (\(error.code)).")
@@ -271,14 +289,14 @@ final class TunnelRunner {
 
         // Detach leaves the session available for the explicit, observable F5 hangup.
         stopCurrentProcess(intent: .detach) { [weak self, weak operation] in
-            guard let self, let operation, self.logoutOperations[gw] === operation else { return }
+            guard let self, let operation, self.logoutOperations[gw.sessionAccount] === operation else { return }
             guard let session else {
                 operation.serverPending = false
                 self.finishLogoutIfReady(gateway: gw, operation: operation)
                 return
             }
             self.sendServerHangup(session: session, gateway: gw) { [weak self, weak operation] result in
-                guard let self, let operation, self.logoutOperations[gw] === operation else { return }
+                guard let self, let operation, self.logoutOperations[gw.sessionAccount] === operation else { return }
                 operation.serverPending = false
                 if case .failure(let error) = result {
                     operation.failures.append(error.localizedDescription)
@@ -289,17 +307,17 @@ final class TunnelRunner {
     }
 
     private func finishLogoutIfReady(gateway: UWGateway, operation: LogoutOperation) {
-        guard logoutOperations[gateway] === operation, !operation.webKitPending, !operation.serverPending,
+        guard logoutOperations[gateway.sessionAccount] === operation, !operation.webKitPending, !operation.serverPending,
               processGateway != gateway || process == nil else { return }
-        logoutOperations.removeValue(forKey: gateway)
+        logoutOperations.removeValue(forKey: gateway.sessionAccount)
         let result: Result<Void, NSError>
         if operation.failures.isEmpty {
-            logoutErrors.removeValue(forKey: gateway)
+            logoutErrors.removeValue(forKey: gateway.sessionAccount)
             if selectedGateway == gateway && state == .signingOut { state = .disconnected }
             result = .success(())
         } else {
             let message = operation.failures.joined(separator: " ")
-            logoutErrors[gateway] = message
+            logoutErrors[gateway.sessionAccount] = message
             if selectedGateway == gateway && state == .signingOut { state = .error(message) }
             result = .failure(NSError(domain: "com.blueagle.uwvpn.logout", code: 1,
                                       userInfo: [NSLocalizedDescriptionKey: message]))
@@ -415,7 +433,7 @@ final class TunnelRunner {
                                              expectedGeneration: gen, process: proc, gateway: gw)
             }
         }
-        let port = socksPort
+        guard let port = selectedRoute?.socksPort else { return }
         if nowNeedsUpstreamProbe {
             nextUpstreamProbe = Date().addingTimeInterval(30)
             tunnelProbe(gw, port, complete)
@@ -478,12 +496,12 @@ final class TunnelRunner {
         switch KeychainStore.load(gateway: gateway) {
         case .success(let session):
             if let session, session.isValidNow {
-                cachedSessions[gateway] = session
+                cachedSessions[gateway.sessionAccount] = session
             } else {
-                cachedSessions.removeValue(forKey: gateway)
+                cachedSessions.removeValue(forKey: gateway.sessionAccount)
             }
         case .failure:
-            cachedSessions.removeValue(forKey: gateway)
+            cachedSessions.removeValue(forKey: gateway.sessionAccount)
         }
     }
 
@@ -509,8 +527,8 @@ final class TunnelRunner {
             onComplete: { [weak self] session in
                 guard let self, self.generation == gen else { return }
                 self.activeLogin = nil
-                self.cachedSessions[gateway] = session
-                self.logoutErrors.removeValue(forKey: gateway)
+                self.cachedSessions[gateway.sessionAccount] = session
+                self.logoutErrors.removeValue(forKey: gateway.sessionAccount)
                 if case .success = KeychainStore.save(session: session, gateway: gateway) {
                     self.defaults.removeObject(forKey: self.sessionRevocationKey(gateway))
                 }
@@ -539,97 +557,52 @@ final class TunnelRunner {
             return
         }
 
-        if Self.isLocalPortOccupied(socksPort) {
+        guard selectedGateway == gateway, let route = selectedRoute else {
+            desiredConnected = false
+            state = .error(selectionIssue ?? "No verified SOCKS binding for this gateway.")
+            return
+        }
+        guard portIsAvailable(route.socksPort) else {
             reconnectAttempts += 1
-            if reconnectAttempts == 1 {
-                Self.logger.notice("The SOCKS5 port is still occupied. Waiting before starting OpenConnect.")
-            }
-            scheduleReconnect(delay: retryDelay)
+            scheduleReconnect(delay: retryDelay, occupiedPort: route.socksPort)
             return
         }
-
-        guard let resourceDir = Bundle.main.resourcePath else {
+        guard let resources = Bundle.main.resourcePath else {
+            desiredConnected = false
             state = .error("Missing app resources")
-            desiredConnected = false
             return
         }
 
-        let openconnectPath = "\(resourceDir)/bin/openconnect"
-        let bridgePath = "\(resourceDir)/bin/tun-bridge.sh"
-        guard FileManager.default.isExecutableFile(atPath: openconnectPath),
-              FileManager.default.isExecutableFile(atPath: "\(resourceDir)/bin/tun-socks"),
-              FileManager.default.isExecutableFile(atPath: bridgePath) else {
-            state = .error("Missing bundled VPN helpers")
-            desiredConnected = false
-            return
-        }
-
-        state = .connecting
         stopIntent = .none
         lastPhysicalInterface = relay.currentPhysicalInterfaceName()
-
-        let splitStem = gateway.publishesSplitRules ? gateway.ruleFileStem : ""
-        let scriptCmd = "exec \(Self.shellQuote(bridgePath)) \(Self.shellQuote(gateway.id)) \(socksPort) \(Self.shellQuote(splitStem))"
-        let proc = Process()
-        let stdinPipe = Pipe()
-        let stderrPipe = Pipe()
-        proc.executableURL = URL(fileURLWithPath: openconnectPath)
-        proc.arguments = [
-            "--protocol=f5",
-            "--cookie-on-stdin",
-            "--no-dtls",
-            "--reconnect-timeout=\(UWConfig.openconnectReconnectTimeoutSec)",
-            "--useragent=\(UWConfig.linuxUserAgent)",
-            "--proxy=http://\(UWConfig.loopbackHost):\(relay.port)",
-            "--script-tun",
-            "--script=\(scriptCmd)",
-            gateway.gatewayURL.absoluteString
-        ]
-        proc.standardInput = stdinPipe
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = stderrPipe
-
-        self.process = proc
-        self.processGateway = gateway
-
-        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-            } else {
-                let text = String(decoding: data, as: UTF8.self)
-                if let marker = text.range(of: "tun-socks: fatal errno="),
-                   let code = Int32(text[marker.upperBound...].prefix(while: { $0.isASCII && $0.isNumber })) {
-                    Self.logger.error("tun-socks terminated with errno \(code, privacy: .public).")
-                }
-            }
-        }
-
-        proc.terminationHandler = { [weak self] terminated in
-            DispatchQueue.main.async {
-                self?.handleProcessExit(process: terminated, exitCode: terminated.terminationStatus, procGeneration: gen, gateway: gateway)
-            }
-        }
-
+        let run: OpenConnectProcess
         do {
-            try proc.run()
+            run = try OpenConnectProcess(gateway: gateway, port: route.socksPort, relayPort: relay.port,
+                                         resourceDirectory: resources, onErrno: { [weak self] process, runID, code in
+                Self.logger.error("tun-socks terminated with errno \(code, privacy: .public).")
+                guard code == EADDRINUSE, let self, self.process === process, self.child?.id == runID,
+                      self.generation == gen, self.stopIntent == .none, self.desiredConnected,
+                      self.selectedGateway == gateway else { return }
+                self.reconnectAttempts += 1
+                self.state = .portOccupied(route.socksPort)
+                self.stopCurrentProcess(intent: .detach) { [weak self] in
+                    guard let self, self.generation == gen, self.desiredConnected else { return }
+                    self.scheduleReconnect(delay: self.retryDelay, occupiedPort: route.socksPort)
+                }
+            }, onExit: { [weak self] process, runID, exitCode in
+                self?.handleProcessExit(process: process, runID: runID, exitCode: exitCode, procGeneration: gen, gateway: gateway)
+            })
+            try run.start()
         } catch {
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
-            try? stdinPipe.fileHandleForWriting.close()
-            try? stdinPipe.fileHandleForReading.close()
-            try? stderrPipe.fileHandleForReading.close()
-            self.process = nil
-            self.processGateway = nil
             desiredConnected = false
-            state = .error("Failed to launch OpenConnect")
+            state = .error(error is ConfigurationError ? error.localizedDescription : "Failed to launch OpenConnect")
             return
         }
-
-        do {
-            try stdinPipe.fileHandleForWriting.write(contentsOf: Data((session.cookieHeader + "\n").utf8))
-            try stdinPipe.fileHandleForWriting.close()
-        } catch {
-            try? stdinPipe.fileHandleForWriting.close()
+        child = run
+        processGateway = gateway
+        state = .connecting
+        do { try run.send(session) }
+        catch {
             stopCurrentProcess(intent: .detach) { [weak self] in
                 guard let self, self.generation == gen else { return }
                 self.reconnectAttempts += 1
@@ -644,7 +617,7 @@ final class TunnelRunner {
 
     private func pollForSocksReadiness(expectedGeneration gen: UInt64, gateway: UWGateway, deadline: DispatchTime) {
         guard generation == gen, desiredConnected, stopIntent == .none, let proc = process, proc.isRunning else { return }
-        let port = socksPort
+        guard let port = selectedRoute?.socksPort else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let ready = Self.probeSocks5Handshake(port: port)
             DispatchQueue.main.async {
@@ -656,9 +629,6 @@ final class TunnelRunner {
                     self.state = .connected(since: Date(), health: gateway.effectiveHealthCheckURL == nil ? .unverified : .localReady)
                     self.startSocksHealthMonitoring()
                     self.startKeepaliveTimer(expectedGeneration: gen)
-                    if gateway.publishesSplitRules {
-                        self.refreshSurgeIfSplitRulesChanged(gateway: gateway)
-                    }
                     return
                 }
                 if DispatchTime.now() >= deadline {
@@ -675,9 +645,9 @@ final class TunnelRunner {
         }
     }
 
-    private func handleProcessExit(process terminated: Process, exitCode: Int32, procGeneration: UInt64, gateway: UWGateway) {
-        guard self.process === terminated else { return }
-        self.process = nil
+    private func handleProcessExit(process terminated: Process, runID: String, exitCode: Int32, procGeneration: UInt64, gateway: UWGateway) {
+        guard self.process === terminated, child?.id == runID else { return }
+        child = nil
         self.processGateway = nil
         stopSocksHealthMonitoring()
         stopKillTimer?.cancel()
@@ -694,6 +664,7 @@ final class TunnelRunner {
         stopWaiters.removeAll()
         let activeStopIntent = stopIntent
         stopIntent = .none
+        onStateChange()
         for waiter in waiters { waiter() }
 
         if activeStopIntent != .none || generation != procGeneration || !desiredConnected || selectedGateway != gateway {
@@ -705,7 +676,7 @@ final class TunnelRunner {
 
         // OpenConnect exits with code 2 on rejected/expired cookie.
         if exitCode == 2 {
-            cachedSessions.removeValue(forKey: gateway)
+            cachedSessions.removeValue(forKey: gateway.sessionAccount)
             _ = KeychainStore.clear(gateway: gateway)
             openLoginWindow(for: gateway, expectedGeneration: procGeneration)
             return
@@ -720,16 +691,16 @@ final class TunnelRunner {
             reconnectAttempts += 1
             scheduleReconnect(delay: retryDelay)
         } else {
-            cachedSessions.removeValue(forKey: gateway)
+            cachedSessions.removeValue(forKey: gateway.sessionAccount)
             _ = KeychainStore.clear(gateway: gateway)
             openLoginWindow(for: gateway, expectedGeneration: procGeneration)
         }
     }
 
-    private func scheduleReconnect(delay: TimeInterval) {
+    private func scheduleReconnect(delay: TimeInterval, occupiedPort: UInt16? = nil) {
         let gen = generation
         reconnectWorkItem?.cancel()
-        let reconnecting = TunnelState.reconnecting(attempt: reconnectAttempts)
+        let reconnecting = occupiedPort.map { TunnelState.portOccupied($0) } ?? .reconnecting(attempt: reconnectAttempts)
         if state != reconnecting { state = reconnecting }
         guard networkOnline else {
             reconnectWorkItem = nil
@@ -760,19 +731,20 @@ final class TunnelRunner {
         keepaliveTask?.cancel()
         keepaliveTask = nil
         keepaliveRequest = nil
-        guard let proc = process else {
+        guard let child else {
             completion()
             return
         }
         stopWaiters.append(completion)
-        guard proc.isRunning else { return }
         if stopIntent == .none {
             stopIntent = intent
-            _ = kill(proc.processIdentifier, SIGHUP)
+            onStateChange()
+            guard child.process.isRunning else { return }
+            child.terminate()
 
             let killItem = DispatchWorkItem { [weak self] in
-                guard let self, let active = self.process, active === proc, active.isRunning else { return }
-                _ = kill(active.processIdentifier, SIGKILL)
+                guard self?.child === child else { return }
+                child.terminate(force: true)
             }
             stopKillTimer?.cancel()
             stopKillTimer = killItem
@@ -810,7 +782,7 @@ final class TunnelRunner {
     private func performKeepalive(expectedGeneration gen: UInt64) {
         guard generation == gen, desiredConnected, state.isConnected, stopIntent == .none else { return }
         let gw = selectedGateway
-        guard let session = cachedSessions[gw], keepaliveTask == nil else { return }
+        guard let session = cachedSessions[gw.sessionAccount], keepaliveTask == nil else { return }
 
         let url = gw.gatewayURL.appendingPathComponent("vdesk/timeoutagent-i.php")
         var req = URLRequest(url: url)
@@ -834,7 +806,7 @@ final class TunnelRunner {
                 let deleted = cookies.contains { $0.name == "MRHSession" && $0.value == "deleted" }
                 let path = http.url?.path.lowercased() ?? ""
                 if deleted || path.contains("hangup") || path.contains("my.policy") || http.statusCode == 401 || http.statusCode == 403 {
-                    self.cachedSessions.removeValue(forKey: gw)
+                    self.cachedSessions.removeValue(forKey: gw.sessionAccount)
                     _ = KeychainStore.clear(gateway: gw)
                     self.stopCurrentProcess(intent: .detach) { [weak self] in
                         guard let self, self.generation == gen, self.desiredConnected else { return }
@@ -854,7 +826,7 @@ final class TunnelRunner {
                 }
                 updated.savedAt = Date().timeIntervalSince1970
                 if updated != session {
-                    self.cachedSessions[gw] = updated
+                    self.cachedSessions[gw.sessionAccount] = updated
                     _ = KeychainStore.save(session: updated, gateway: gw)
                     self.onStateChange()
                 }
@@ -899,7 +871,10 @@ final class TunnelRunner {
 
     func testConnection(completion: @escaping (String) -> Void) {
         let gw = selectedGateway
-        let port = socksPort
+        guard let port = selectedRoute?.socksPort else {
+            completion(selectionIssue ?? "No verified SOCKS binding for this gateway.")
+            return
+        }
         tunnelProbe(gw, port) { result in
             let health: String
             switch result {
@@ -915,34 +890,6 @@ final class TunnelRunner {
                 health = "Upstream health test: Local proxy ready"
             }
             DispatchQueue.main.async { completion("Gateway: \(gw.title)\n\(health)") }
-        }
-    }
-
-    private func refreshSurgeIfSplitRulesChanged(gateway: UWGateway) {
-        let dir = UWConfig.supportDirectory
-        let splitText = (try? String(contentsOf: dir.appendingPathComponent("\(gateway.ruleFileStem)-split.list"), encoding: .utf8)) ?? ""
-        let excText = (try? String(contentsOf: dir.appendingPathComponent("\(gateway.ruleFileStem)-exclude.list"), encoding: .utf8)) ?? ""
-        let snapshot = [gateway.ruleFileStem, splitText, excText].map { text in
-            text.split(separator: "\n").filter { !$0.hasPrefix("#") }.joined(separator: "\n")
-        }.joined(separator: "\n\n")
-        surgeReload.update(snapshot)
-    }
-
-    private static func isLocalPortOccupied(_ port: UInt16) -> Bool {
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { Darwin.close(fd) }
-        var yes: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
-        addr.sin_addr = in_addr(s_addr: inet_addr(UWConfig.loopbackHost))
-        return withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) != 0 && errno == EADDRINUSE
-            }
         }
     }
 
@@ -977,7 +924,4 @@ final class TunnelRunner {
         return n == 2 && reply[0] == 0x05 && reply[1] == 0x00
     }
 
-    private static func shellQuote(_ arg: String) -> String {
-        "'" + arg.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
 }

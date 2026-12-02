@@ -14,15 +14,16 @@ cp "$root/tests/fake-openconnect.py" "$helpers/openconnect"
 touch "$helpers/"{tun-socks,tun-bridge.sh}
 chmod +x "$helpers/"{openconnect,tun-socks,tun-bridge.sh}
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-src="$root/src/UWVPN"
+source "$root/scripts/swift-sources.zsh"
+uwvpn_swift_sources "$root/src/UWVPN" App/main.swift Session/KeychainStore.swift
 xcrun swiftc -swift-version 5 -warnings-as-errors -o "$app/MacOS/Health" \
     "$root/tests/TunnelRecovery.swift" \
-    "$src/"{Models,GatewayRelay,SurgeModule,WebLoginWindow,TunnelController}.swift
+    "${uwvpn_sources[@]}"
 "$app/MacOS/Health" "$work/pids" "$port"
 
 xcrun swiftc -swift-version 5 -warnings-as-errors -o "$work/HealthLifecycle" \
     "$root/tests/TunnelHealthLogout.swift" \
-    "$src/"{Models,GatewayRelay,SurgeModule,WebLoginWindow,TunnelController}.swift
+    "${uwvpn_sources[@]}"
 "$work/HealthLifecycle"
 
 "$app/MacOS/Health" "$work/health-pids" "$port" --health

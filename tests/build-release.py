@@ -25,7 +25,9 @@ class BuildReleaseTests(unittest.TestCase):
 import os, sys
 with open(os.environ["TOOL_LOG"], "a") as log: log.write("packaged-tunnel " + sys.argv[1] + "\\n")
 ''')
-        (self.repo / "src" / "UWVPN" / "BuildFixture.swift").write_text('let buildFixture = true\n')
+        nested = self.repo / "src" / "UWVPN" / "Nested Source"
+        nested.mkdir()
+        (nested / "BuildFixture.swift").write_text('let buildFixture = true\n')
         self.commit("fixture")
         self.revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo, text=True).strip()
 

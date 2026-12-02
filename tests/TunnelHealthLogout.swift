@@ -61,8 +61,8 @@ struct TunnelHealthLogout {
         try! Data(valid.utf8).write(to: file)
         let loaded = try! GatewayConfiguration.load(from: file)
         precondition(loaded.gateways[0].effectiveHealthCheckURL?.host == "health.example.com")
-        precondition(UWGateway.allInternet.effectiveHealthCheckURL == URL(string: UWConfig.campusTestURL))
-        precondition(UWGateway.campusOnly.effectiveHealthCheckURL == URL(string: UWConfig.campusTestURL))
+        precondition(UWGateway.allInternet.effectiveHealthCheckURL == UWPresets.healthURL)
+        precondition(UWGateway.campusOnly.effectiveHealthCheckURL == UWPresets.healthURL)
         for badURL in ["http://health.example.com/ready", "https://user@health.example.com/ready", "https://health.example.com/ready#fragment"] {
             let invalid = valid.replacingOccurrences(of: "https://health.example.com/ready", with: badURL)
             try! Data(invalid.utf8).write(to: file)
@@ -79,7 +79,10 @@ struct TunnelHealthLogout {
         defaults: UserDefaults = UserDefaults(suiteName: "com.blueagle.uwvpn.fixture.\(UUID().uuidString)")!
     ) -> TunnelRunner {
         return TunnelRunner(
-            relay: relay, configuration: configuration, socksPort: 11081,
+            relay: relay, configuration: configuration,
+            endpoints: EndpointTable(routes: Dictionary(uniqueKeysWithValues: configuration.gateways.map {
+                ($0.id, GatewayRoute(gateway: $0, port: 11081))
+            }), issues: [:], warnings: []),
             clearWebsiteData: clear, tunnelProbe: probe,
             configureSession: { $0.protocolClasses = [FixtureURLProtocol.self] }, defaults: defaults,
             onStateChange: {}

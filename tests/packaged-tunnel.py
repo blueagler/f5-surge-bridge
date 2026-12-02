@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import fcntl
 import os
 from pathlib import Path
 import signal
@@ -8,9 +9,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 
-def start_tunnel(app, home, port, ipv6, send_buffer=1000, rule_stem="test-rules"):
+def start_tunnel(app, home, port, ipv6, run_id, send_buffer=1000, extra_env=None, gateway="fixture"):
     resources = app / "Contents" / "Resources" / "bin"
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     right.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, send_buffer)
@@ -39,8 +41,12 @@ def start_tunnel(app, home, port, ipv6, send_buffer=1000, rule_stem="test-rules"
         "CISCO_IPV6_SPLIT_EXC_0_ADDR": "fd30::",
         "CISCO_IPV6_SPLIT_EXC_0_MASKLEN": "64",
     })
+    env.update(extra_env or {})
+    arguments = [str(resources / "tun-bridge.sh"), gateway, str(port)]
+    if run_id is not None:
+        arguments.append(run_id)
     proc = subprocess.Popen(
-        [str(resources / "tun-bridge.sh"), "fixture", str(port), rule_stem],
+        arguments,
         env=env,
         pass_fds=(right.fileno(),),
         stdout=subprocess.PIPE,
@@ -80,10 +86,30 @@ def stop_tunnel(proc, peer):
     assert proc.returncode == 0, output
 
 
-def rule_lines(home, suffix):
-    path = home / "Library" / "Application Support" / "UWVPN" / f"test-rules-{suffix}.list"
-    assert path.is_file(), f"missing {path}"
-    return [line for line in path.read_text().splitlines() if not line.startswith("#")]
+def rules_root(home):
+    return home / "Library" / "Application Support" / "UWVPN" / "rules"
+
+
+def wait_for_batch(proc, home, run_id, previous=()):
+    directory = rules_root(home) / "incoming" / run_id
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        assert proc.poll() is None, proc.stdout.read() if proc.poll() is not None else ""
+        batches = [path for path in directory.glob("*") if not path.name.startswith(".") and path not in previous]
+        if batches:
+            batch, = batches
+            assert str(uuid.UUID(batch.name)) == batch.name
+            assert set(p.name for p in batch.iterdir()) == {"split.list", "exclude.list"}
+            assert (rules_root(home) / "live" / run_id / batch.name).is_file()
+            return batch
+        time.sleep(0.025)
+    raise AssertionError(f"missing complete batch under {directory}")
+
+
+def rule_lines(batch, suffix):
+    lines = (batch / f"{suffix}.list").read_text().splitlines()
+    assert lines[0].startswith("# Derived from F5 BIG-IP "), lines
+    return lines[1:]
 
 
 def check_udp_round_trip(peer, port):
@@ -137,11 +163,13 @@ def main():
                 "IP-CIDR6,fd30::/64,no-resolve",
             ]),
         ):
-            proc, peer = start_tunnel(app, home, port, ipv6, send_buffer)
+            run = str(uuid.uuid4())
+            proc, peer = start_tunnel(app, home, port, ipv6, run, send_buffer)
             try:
                 wait_for_greeting(proc, port)
-                split = rule_lines(home, "split")
-                exclude = rule_lines(home, "exclude")
+                batch = wait_for_batch(proc, home, run)
+                split = rule_lines(batch, "split")
+                exclude = rule_lines(batch, "exclude")
                 assert "IP-CIDR,10.20.0.0/16,no-resolve" in split, split
                 assert "DOMAIN-SUFFIX,example.test" in split, split
                 assert "IP-CIDR,10.30.0.0/24,no-resolve" in exclude, exclude
@@ -156,13 +184,13 @@ def main():
         blocker.bind(("127.0.0.1", 0))
         blocker.listen()
         occupied = blocker.getsockname()[1]
-        for path in (home / "Library" / "Application Support" / "UWVPN").glob("test-rules-*.list"):
-            path.unlink()
-        proc, peer = start_tunnel(app, home, occupied, "fd00::2/64")
+        run = str(uuid.uuid4())
+        proc, peer = start_tunnel(app, home, occupied, "fd00::2/64", run)
         try:
             output = proc.communicate(timeout=5)[0]
             assert proc.returncode != 0, "occupied SOCKS port unexpectedly started"
-            assert not list((home / "Library" / "Application Support" / "UWVPN").glob("test-rules-*.list")), output
+            assert not (rules_root(home) / "incoming" / run).exists(), output
+            assert not (rules_root(home) / "live" / run).exists(), output
             print("PASS occupied SOCKS port publishes no split rules")
         finally:
             peer.close()
@@ -171,15 +199,75 @@ def main():
                 proc.wait()
             blocker.close()
 
-        proc, peer = start_tunnel(app, home, port, "::", rule_stem="")
+        before = set(rules_root(home).rglob("*"))
+        proc, peer = start_tunnel(app, home, port, "::", None)
         try:
             wait_for_greeting(proc, port)
-            assert not list((home / "Library" / "Application Support" / "UWVPN").glob("*.list"))
+            assert set(rules_root(home).rglob("*")) == before
             print("PASS gateway with split rules disabled publishes no rules")
             check_udp_round_trip(peer, port)
             print("PASS packaged SOCKS5 UDP round trip over VPNFD")
         finally:
             stop_tunnel(proc, peer)
+
+        for invalid, gateway in (("", "fixture"), ("not-a-uuid", "fixture"), (None, "../invalid")):
+            proc, peer = start_tunnel(app, home, port, "::", invalid, gateway=gateway)
+            try:
+                output = proc.communicate(timeout=5)[0]
+                assert proc.returncode != 0, output
+            finally:
+                peer.close()
+        print("PASS bridge rejects invalid and explicitly empty IDs")
+
+        blocked_home = isolated / "blocked-home"
+        blocked_home.mkdir()
+        support = rules_root(blocked_home).parent
+        support.parent.mkdir(parents=True)
+        support.write_text("blocked")
+        run = str(uuid.uuid4())
+        empty = {"CISCO_DEF_DOMAIN": "", "CISCO_SPLIT_INC": "0", "CISCO_SPLIT_EXC": "0"}
+        proc, peer = start_tunnel(app, blocked_home, port, "::", run, extra_env=empty)
+        try:
+            wait_for_greeting(proc, port)
+            check_udp_round_trip(peer, port)
+            assert not rules_root(blocked_home).exists()
+            support.unlink()
+            batch = wait_for_batch(proc, blocked_home, run)
+            assert rule_lines(batch, "split") == rule_lines(batch, "exclude") == []
+            assert list(batch.parent.iterdir()) == [batch]
+        finally:
+            stop_tunnel(proc, peer)
+        print("PASS real UDP during diagnostics and rule writes failure, then one complete empty batch")
+
+        first = batch
+        register = rules_root(blocked_home) / "live" / run / first.name
+        with register.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        proc, peer = start_tunnel(app, blocked_home, port, "::", run)
+        try:
+            wait_for_greeting(proc, port)
+            batch = wait_for_batch(proc, blocked_home, run, previous=(first,))
+            assert first.is_dir() and batch.name != first.name
+            with (register.parent / batch.name).open("rb") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise AssertionError("new helper did not hold its registration")
+        finally:
+            stop_tunnel(proc, peer)
+        print("PASS two helper invocations in one run use distinct batches and release their locks")
+
+        run = str(uuid.uuid4())
+        proc, peer = start_tunnel(app, home, port, "::", run, extra_env={"CISCO_SPLIT_INC_0_ADDR": ""})
+        try:
+            wait_for_greeting(proc, port)
+            check_udp_round_trip(peer, port)
+            assert not (rules_root(home) / "incoming" / run).exists()
+        finally:
+            stop_tunnel(proc, peer)
+        print("PASS malformed split input preserves SOCKS forwarding and publishes no partial batch")
 
 
 if __name__ == "__main__":

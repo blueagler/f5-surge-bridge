@@ -28,11 +28,14 @@ func main() {
 
 func run() error {
 	if len(os.Args) < 2 || len(os.Args) > 3 {
-		return fmt.Errorf("usage: tun-socks port [rule-stem]")
+		return fmt.Errorf("usage: tun-socks port [run-uuid]")
 	}
 	port, err := strconv.ParseUint(os.Args[1], 10, 16)
 	if err != nil || port == 0 {
 		return fmt.Errorf("invalid SOCKS5 port")
+	}
+	if len(os.Args) == 3 && !runIDPattern.MatchString(os.Args[2]) {
+		return fmt.Errorf("invalid run UUID")
 	}
 	fd, err := strconv.Atoi(os.Getenv("VPNFD"))
 	if err != nil || fd < 3 {
@@ -64,18 +67,23 @@ func run() error {
 		return err
 	}
 	defer listener.Close()
-	if len(os.Args) == 3 && os.Args[2] != "" {
-		if err := vpn.publishSplitRules(os.Args[2]); err != nil {
-			return err
-		}
-	}
-
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGHUP, syscall.SIGTERM, os.Interrupt)
 	defer cancel()
 	errors := make(chan error, 3)
 	go func() { errors <- vpn.receive(packetConn) }()
 	go func() { errors <- vpn.transmit(ctx, packetConn) }()
 	go func() { errors <- vpn.serve(ctx, listener) }()
+	if len(os.Args) == 3 {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			vpn.runRulePublisher(ctx, os.Args[2])
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+	}
 	// OpenConnect normally signals the script's process group. Also release the
 	// listener if it is killed before it can send SIGHUP.
 	ticker := time.NewTicker(250 * time.Millisecond)

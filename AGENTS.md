@@ -2,12 +2,12 @@
 
 ## Source entry points
 
-- `src/UWVPN/AppDelegate.swift` owns the macOS menu, configuration and system events. `Models.swift` validates gateway configuration. `WebLoginWindow.swift` and `KeychainStore.swift` manage sign-in and sessions.
-- `src/UWVPN/GatewayRelay.swift` binds gateway connections to the physical interface. Keep the CONNECT host allowlist and reject Surge fake addresses in both IP families.
-- `src/UWVPN/TunnelController.swift` owns OpenConnect and starts `tun-bridge.sh`. The script hands OpenConnect’s inherited `VPNFD` to `src/tun-socks/`. The helper publishes Surge split rules using the addresses and MTU it actually supports.
+- `src/UWVPN/App/` owns the macOS menu, single-instance lock and system events. `Gateway/GatewayConfiguration.swift` validates settings and `Gateway/EndpointBindings.swift` migrates and persists SOCKS bindings.
+- `src/UWVPN/Gateway/GatewayRelay.swift` binds gateway connections to the physical interface. Keep the CONNECT host allowlist and reject Surge fake addresses in both IP families.
+- `src/UWVPN/Session/` owns WebKit and Keychain sign-in, tunnel intent and OpenConnect process lifetime. OpenConnect starts `tun-bridge.sh`, which hands the inherited `VPNFD` to `src/tun-socks/`.
 - `src/tun-socks/` implements loopback SOCKS5 TCP/UDP and VPN DNS through gVisor. Preserve raw packet boundaries and keep destination traffic inside the userspace tunnel.
-- `src/UWVPN/SurgeModule.swift` generates and enables the macOS Surge module. `surge/uw-vpn.conf` contains the user’s Surge profile definitions.
-- `scripts/build-app.sh` packages one architecture. `scripts/build-helpers.sh` builds pinned native dependencies. `scripts/build-universal.sh` assembles two signed architecture archives. `.github/workflows/release.yml` owns CI and publishing.
+- `src/UWVPN/Surge/` reads live helper batches, journals module writes and checks effective rules by source. `surge/uw-vpn.conf` contains the UW Profile definitions.
+- `scripts/swift-sources.zsh` enumerates Swift sources for production and fixtures. `scripts/build-app.sh` packages one architecture. `scripts/build-helpers.sh` builds pinned native dependencies. `scripts/build-universal.sh` assembles two signed architecture archives. `.github/workflows/release.yml` owns CI and publishing.
 
 ## Invariants
 
@@ -22,7 +22,9 @@
 (cd src/tun-socks && CGO_ENABLED=0 go test -mod=readonly ./...)
 /bin/zsh tests/tunnel-recovery.sh
 /bin/zsh tests/gateway-relay.sh
+/bin/zsh tests/gateway-routing.sh
 /bin/zsh -n src/UWVPN/tun-bridge.sh
+python3 tests/build-release.py
 ./scripts/build-app.sh
 codesign --verify --deep --strict dist/UWVPN.app
 ```
