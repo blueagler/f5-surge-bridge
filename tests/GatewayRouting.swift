@@ -19,10 +19,12 @@ private func config(_ gateways: UWGateway...) -> GatewayConfiguration {
     GatewayConfiguration(defaultGateway: gateways[0].id, gateways: gateways, directHosts: nil)
 }
 
-private func wait(_ condition: () -> Bool) {
+private func wait(file: StaticString = #file, line: UInt = #line, _ condition: () -> Bool) {
     let deadline = Date().addingTimeInterval(6)
-    while !condition() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.025)) }
-    precondition(condition(), "Timed out waiting for fixture state")
+    while !condition() {
+        precondition(Date() < deadline, "Timed out waiting for fixture state", file: file, line: line)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.025))
+    }
 }
 
 private func put(_ text: String, _ file: URL) throws {
@@ -194,10 +196,12 @@ struct GatewayRoutingTests {
         publication.update(route: a, hosts: hosts, run: runA)
         wait { surge.revisions.last?.contains("Policy A") == true && status.contains("pending") }
         let b1 = try Helper(surge, run: runB, split: "IP-CIDR,10.0.0.0/8,no-resolve\n", exclude: "")
-        let boundary = surge.revisions.count
-        publication.update(route: b, hosts: hosts, run: runB)
-        wait { surge.revisions.count > boundary && surge.revisions.last?.contains("RULE-SET") == false }
+        let beforeSwitch = surge.revisions.count
+        // Block neutral readback before switching, even if the test thread is delayed.
         try surge.setMode("ambiguous")
+        publication.update(route: b, hosts: hosts, run: runB)
+        wait { surge.revisions.dropFirst(beforeSwitch).contains { !$0.contains("RULE-SET") } }
+        let boundary = surge.revisions[beforeSwitch...].firstIndex { !$0.contains("RULE-SET") }!
         wait { surge.revisions.count > boundary + 1 }
         precondition(surge.revisions.dropFirst(boundary).allSatisfy { !$0.contains("RULE-SET") })
         try surge.setMode("truncated")
