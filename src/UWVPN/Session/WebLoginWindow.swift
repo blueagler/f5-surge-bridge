@@ -65,6 +65,8 @@ final class WebLoginController: NSObject, NSWindowDelegate, WKNavigationDelegate
             backing: .buffered,
             defer: false
         )
+        // The controller owns the window until the login attempt ends.
+        win.isReleasedWhenClosed = false
         win.title = "UWVPN Sign In — \(gateway.gatewayHost)"
         win.delegate = self
         win.contentView = view

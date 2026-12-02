@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -51,7 +52,32 @@ struct TunnelHealthLogout {
         testManualCustomHealth()
         testLogoutFailuresAndQuit()
         testWebKitFailureAndSuccessfulLogout()
+        testLoginWindowClose()
         print("Verified custom health, logout failures, and delayed cleanup on quit")
+    }
+
+    static func testLoginWindowClose() {
+        let app = NSApplication.shared
+        let gateway = UWGateway(id: "window-test", name: "Window fixture", gatewayURL: URL(string: "https://127.0.0.1/")!, splitRules: false)
+        for userClosesWindow in [true, false] {
+            autoreleasepool {
+                var cancellations = 0
+                let login = WebLoginController(gateway: gateway, relayPort: 9, onComplete: { _ in
+                    preconditionFailure("Unexpected fixture login")
+                }, onCancel: { cancellations += 1 })
+                login.show()
+                let deadline = Date().addingTimeInterval(10)
+                while !app.windows.contains(where: { $0.delegate === login }), Date() < deadline {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                }
+                guard let window = app.windows.first(where: { $0.delegate === login }) else { preconditionFailure("Login window never opened") }
+                precondition(!window.isReleasedWhenClosed)
+                if userClosesWindow { window.close() } else { login.closeSilently() }
+                precondition(!window.isVisible && cancellations == (userClosesWindow ? 1 : 0))
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        }
+        print("Verified user and controller close paths through the AppKit autorelease pool")
     }
 
     static func validateConfiguration() {
