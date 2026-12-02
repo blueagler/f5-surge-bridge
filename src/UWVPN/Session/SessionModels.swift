@@ -1,48 +1,5 @@
 import Foundation
 
-enum UWGateway: String, CaseIterable, Identifiable {
-    case allInternet = "all"
-    case campusOnly = "campus"
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .allInternet: return "All Internet (huskyonnet-ns.uw.edu)"
-        case .campusOnly: return "Campus Only (huskyonnet.uw.edu)"
-        }
-    }
-
-    var shortLabel: String {
-        switch self {
-        case .allInternet: return "All Internet"
-        case .campusOnly: return "Campus Only"
-        }
-    }
-
-    var gatewayURL: URL {
-        switch self {
-        case .allInternet: return URL(string: "https://huskyonnet-ns.uw.edu/")!
-        case .campusOnly: return URL(string: "https://huskyonnet.uw.edu/")!
-        }
-    }
-
-    var gatewayHost: String {
-        gatewayURL.host!.lowercased()
-    }
-
-    var webStoreUUID: UUID {
-        switch self {
-        case .allInternet: return UUID(uuidString: "A5428E7A-3C2D-4C86-9F6A-3B57C36A1002")!
-        case .campusOnly: return UUID(uuidString: "A5428E7A-3C2D-4C86-9F6A-3B57C36A1001")!
-        }
-    }
-
-    static var allowedGatewayHosts: Set<String> {
-        Set(allCases.map(\.gatewayHost))
-    }
-}
-
 struct StoredSession: Codable, Equatable {
     var sessionID: String
     var f5ST: String
@@ -97,12 +54,26 @@ struct StoredSession: Codable, Equatable {
     }
 }
 
+enum TunnelHealth: Equatable {
+    case localReady
+    case upstreamAvailable
+    case degraded
+    case unverified
+}
+
+enum TunnelProbeResult: Equatable {
+    case localUnavailable
+    case upstream(TunnelHealth)
+}
+
 enum TunnelState: Equatable {
     case disconnected
     case authenticating
     case connecting
-    case connected(since: Date)
+    case connected(since: Date, health: TunnelHealth = .localReady)
+    case signingOut
     case reconnecting(attempt: Int)
+    case portOccupied(UInt16)
     case error(String)
 
     var isConnected: Bool {
@@ -112,7 +83,7 @@ enum TunnelState: Equatable {
 
     var isBusyOrUp: Bool {
         switch self {
-        case .authenticating, .connecting, .connected, .reconnecting:
+        case .authenticating, .connecting, .connected, .signingOut, .reconnecting, .portOccupied:
             return true
         case .disconnected, .error:
             return false
@@ -121,7 +92,6 @@ enum TunnelState: Equatable {
 }
 
 enum UWConfig {
-    static let socksPort: UInt16 = 11080
     static let loopbackHost = "127.0.0.1"
     static let httpsPort: UInt16 = 443
     static let dnsPort: UInt16 = 53
@@ -129,11 +99,8 @@ enum UWConfig {
     static let expirySafetyMargin: TimeInterval = 60
     static let keepaliveInterval: TimeInterval = 480
     static let openconnectReconnectTimeoutSec = 300
-    static let ocproxyKeepaliveSec = 15
     static let maxReconnectBackoffSec: TimeInterval = 30
     static let linuxUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    static let campusTestURL = "https://husky-onnet-test.uw.edu/vpn-test/"
-    static let publicIPTestURL = "https://api.ipify.org/"
-    static let legacyLaunchAgentLabel = "com.blueagle.uwvpn"
     static let surgeCLIPath = "/Applications/Surge.app/Contents/Applications/surge-cli"
+    static let supportDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/UWVPN")
 }

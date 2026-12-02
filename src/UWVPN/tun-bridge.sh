@@ -1,75 +1,34 @@
 #!/bin/zsh
 set -eu
 
-profile_id="${1:?missing profile id}"
-socks_port="${2:?missing socks port}"
-ocproxy_bin="${0:A:h}/ocproxy"
-support_dir="$HOME/Library/Application Support/UWVPN"
-mkdir -p "$support_dir"
-
-tmp_rules=""
-tmp_exc=""
-cleanup_tmp() {
-    rm -f -- "$tmp_rules" "$tmp_exc" 2>/dev/null || true
-}
-trap cleanup_tmp EXIT
-
-if [[ "$profile_id" == "campus" ]]; then
-    tmp_rules=$(mktemp "$support_dir/uw-split.XXXXXXXX")
-    {
-        print "# Derived from F5 BIG-IP protocol options on $(date '+%Y-%m-%d %H:%M:%S')"
-        if [[ -n "${CISCO_DEF_DOMAIN:-}" ]]; then
-            for dom in ${=CISCO_DEF_DOMAIN}; do
-                print "DOMAIN-SUFFIX,${dom}"
-            done
-        fi
-        inc_count="${CISCO_SPLIT_INC:-0}"
-        i=0
-        while (( i < inc_count )); do
-            addr_var="CISCO_SPLIT_INC_${i}_ADDR"
-            mask_var="CISCO_SPLIT_INC_${i}_MASKLEN"
-            addr="${(P)addr_var:-}"
-            masklen="${(P)mask_var:-}"
-            if [[ -n "$addr" && -n "$masklen" ]]; then
-                print "IP-CIDR,${addr}/${masklen},no-resolve"
-            fi
-            i=$((i + 1))
-        done
-    } > "$tmp_rules"
-
-    tmp_exc=$(mktemp "$support_dir/uw-exclude.XXXXXXXX")
-    {
-        print "# Derived from F5 BIG-IP split-exclude options on $(date '+%Y-%m-%d %H:%M:%S')"
-        exc_count="${CISCO_SPLIT_EXC:-0}"
-        j=0
-        while (( j < exc_count )); do
-            addr_var="CISCO_SPLIT_EXC_${j}_ADDR"
-            mask_var="CISCO_SPLIT_EXC_${j}_MASKLEN"
-            addr="${(P)addr_var:-}"
-            masklen="${(P)mask_var:-}"
-            if [[ -n "$addr" && -n "$masklen" ]]; then
-                print "IP-CIDR,${addr}/${masklen},no-resolve"
-            fi
-            j=$((j + 1))
-        done
-    } > "$tmp_exc"
-
-    mv "$tmp_exc" "$support_dir/uw-exclude.list"
-    mv "$tmp_rules" "$support_dir/uw-split.list"
-    tmp_exc=""
-    tmp_rules=""
+if (( $# < 2 || $# > 3 )) || [[ ! "$1" =~ '^[A-Za-z0-9_-]{1,48}$' || ! "$2" =~ '^[0-9]{1,5}$' ]] ||
+    (( 10#$2 < 1 || 10#$2 > 65535 )); then
+    print -u2 'usage: tun-bridge.sh gateway-id port [run-uuid]'
+    exit 1
 fi
+if (( $# == 3 )) && [[ ! "$3" =~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' ]]; then
+    print -u2 'tun-bridge: invalid run UUID'
+    exit 1
+fi
+profile_id="$1"
+shift
+support_dir="${HOME:-}/Library/Application Support/UWVPN"
+umask 077
 
-{
+if [[ -n ${HOME:-} ]] && mkdir -p "$support_dir" && {
     print "profile=${profile_id}"
     print "updated=$(date '+%Y-%m-%d %H:%M:%S')"
     print "ipv4=${INTERNAL_IP4_ADDRESS:-}"
+    print "ipv6=${INTERNAL_IP6_ADDRESS:-}"
     print "netmask=${INTERNAL_IP4_NETMASK:-}"
     print "dns=${INTERNAL_IP4_DNS:-}"
     print "domains=${CISCO_DEF_DOMAIN:-}"
     print "split_inc=${CISCO_SPLIT_INC:-0}"
     print "split_exc=${CISCO_SPLIT_EXC:-0}"
-} > "$support_dir/${profile_id}-meta.txt"
+} > "$support_dir/${profile_id}-meta.txt"; then
+    :
+else
+    print -u2 'tun-bridge: could not write diagnostics'
+fi
 
-trap - EXIT
-exec "$ocproxy_bin" -D "$socks_port" -k 15
+exec "${0:A:h}/tun-socks" "$@"
