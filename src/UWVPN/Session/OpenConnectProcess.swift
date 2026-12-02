@@ -18,7 +18,7 @@ final class OpenConnectProcess {
         let script = "exec " + arguments.map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }.joined(separator: " ")
         process.executableURL = URL(fileURLWithPath: openconnect)
         process.arguments = [
-            "--protocol=f5", "--cookie-on-stdin", "--no-dtls",
+            "--protocol=f5", "--cookie-on-stdin", "--no-dtls", "--cafile=/etc/ssl/cert.pem",
             "--reconnect-timeout=\(UWConfig.openconnectReconnectTimeoutSec)", "--useragent=\(UWConfig.linuxUserAgent)",
             "--proxy=http://\(UWConfig.loopbackHost):\(relayPort)", "--script-tun", "--script=\(script)", gateway.gatewayURL.absoluteString
         ]

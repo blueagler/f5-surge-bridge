@@ -7,6 +7,7 @@ import sys
 import uuid
 
 sys.stdin.readline()
+assert "--cafile=/etc/ssl/cert.pem" in sys.argv
 script = next(arg.removeprefix("--script=") for arg in sys.argv if arg.startswith("--script="))
 verb, bridge, gateway, port, *run = shlex.split(script)
 assert verb == "exec" and bridge.endswith("/tun-bridge.sh") and gateway == "fixture"
