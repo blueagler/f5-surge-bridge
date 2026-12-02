@@ -63,6 +63,9 @@ struct TunnelHealthLogout {
         precondition(loaded.gateways[0].effectiveHealthCheckURL?.host == "health.example.com")
         precondition(UWGateway.allInternet.effectiveHealthCheckURL == UWPresets.healthURL)
         precondition(UWGateway.campusOnly.effectiveHealthCheckURL == UWPresets.healthURL)
+        precondition(UWPresets.confirmsVPN(Data("<p>Congratulations! You are connected to Husky OnNet.</p>".utf8)))
+        precondition(!UWPresets.confirmsVPN(Data("<p>You are not connected to the Husky OnNet VPN.</p>".utf8)))
+        precondition(!UWPresets.confirmsVPN(Data()))
         for badURL in ["http://health.example.com/ready", "https://user@health.example.com/ready", "https://health.example.com/ready#fragment"] {
             let invalid = valid.replacingOccurrences(of: "https://health.example.com/ready", with: badURL)
             try! Data(invalid.utf8).write(to: file)

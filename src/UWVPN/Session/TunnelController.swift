@@ -153,14 +153,19 @@ final class TunnelRunner {
                 }
                 let probe = Process()
                 probe.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-                probe.arguments = ["--disable", "--noproxy", "", "--proxy", "socks5h://\(UWConfig.loopbackHost):\(socksPort)",
-                                   "--fail", "--max-time", "4", "--output", "/dev/null", "--", url.absoluteString]
-                probe.standardOutput = FileHandle.nullDevice
+                let uwResult = gateway.usesUWRoute && url == UWPresets.healthURL ? Pipe() : nil
+                var arguments = ["--disable", "--noproxy", "", "--proxy", "socks5h://\(UWConfig.loopbackHost):\(socksPort)",
+                                 "--fail", "--max-time", "4"]
+                if uwResult != nil { arguments += ["--max-filesize", "65536"] }
+                probe.arguments = arguments + ["--", url.absoluteString]
+                probe.standardOutput = uwResult?.fileHandleForWriting ?? FileHandle.nullDevice
                 probe.standardError = FileHandle.nullDevice
                 do {
                     try probe.run()
+                    uwResult?.fileHandleForWriting.closeFile()
+                    let confirmed = uwResult.map { UWPresets.confirmsVPN($0.fileHandleForReading.readDataToEndOfFile()) } ?? true
                     probe.waitUntilExit()
-                    completion(.upstream(probe.terminationStatus == 0 ? .upstreamAvailable : .degraded))
+                    completion(.upstream(probe.terminationStatus == 0 && confirmed ? .upstreamAvailable : .degraded))
                 } catch {
                     completion(.upstream(.degraded))
                 }
